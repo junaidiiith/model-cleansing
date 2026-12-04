@@ -1,0 +1,112 @@
+import json
+import os
+
+import pandas as pd
+
+from enum import Enum
+from ast import literal_eval
+from tqdm.asyncio import tqdm
+
+from bpmn.constants import (NAMES_COLUMN,
+                            NAMES_WITH_TYPES_COLUMN,
+                            ELEMENT_COUNTS_COLUMN,
+                            SAM_MODELS_PATH,
+                            BPMAI_MODELS_PATH,
+                            BASE_BPMN_DATASETS_PATH)
+from mcp4cm.bpmn.dataloading.bpmai import BPMN_PROCESS_GROUP_NAME, _extract_model_metadata, \
+    _load_model_text
+from mcp4cm.bpmn.dataloading.bpmn_dataset import BPMNDataset, BPMNModel
+from mcp4cm.bpmn.dataloading.json_model import reduce_json_model
+from mcp4cm.bpmn.dataloading.sap_sam import SAP_SAM_BPMN_NAMESPACE, _load_sap_sam_csv_to_df
+
+
+class BPMNModelCollection(Enum):
+    SAP_SAM = 'sap_sam'
+    BPMAI = 'bpmai'
+
+
+def load_bpmn_dataset(path: str, model_collection: BPMNModelCollection) -> BPMNDataset:
+    if model_collection.value == BPMNModelCollection.SAP_SAM.value:
+        return _load_sap_sam_dataset(path)
+    if model_collection.value == BPMNModelCollection.BPMAI.value:
+        return _load_bpmai_dataset(path)
+    raise ValueError(f"Could not load BPMNDataset: BPMNModelCollection is unknown: {model_collection.value}")
+
+
+def load_processed_dataset_from_csv(name: str, fp: str) -> BPMNDataset:
+    def load_processed_names(name: str):
+        if not name:
+            return None
+        return literal_eval(name)
+
+    models = pd.read_csv(fp, na_filter=False, converters={
+        "model_json": lambda x: reduce_json_model(x) if x is not None else None,
+        NAMES_COLUMN: lambda x: load_processed_names(x),
+        NAMES_WITH_TYPES_COLUMN: lambda x: load_processed_names(x),
+        ELEMENT_COUNTS_COLUMN: lambda x: load_processed_names(x),
+    })
+    models.replace("", None, inplace=True)
+    return BPMNDataset(name=name, models=models)
+
+
+def _load_sap_sam_dataset(
+        dataset_path: str = BASE_BPMN_DATASETS_PATH,
+        namespace: str = SAP_SAM_BPMN_NAMESPACE,
+) -> BPMNDataset:
+    dataset_path = os.path.join(dataset_path, SAM_MODELS_PATH)
+    full_dataset = None
+    for model_file in tqdm(os.listdir(dataset_path), desc=f'Loading SAP SAM Dataset @ {dataset_path}'):
+        if not model_file.endswith('.csv'):
+            continue
+
+        full_file_path = os.path.join(dataset_path, model_file)
+
+        partial_df = _load_sap_sam_csv_to_df(file_path=full_file_path, relevant_namespace=namespace, cull_json=True)
+
+        if full_dataset is None:
+            full_dataset = partial_df
+        else:
+            full_dataset = pd.concat([full_dataset, partial_df])
+
+    full_dataset.reset_index(drop=False, inplace=True, names='id')
+    full_dataset.fillna({'name': ''}, inplace=True)
+
+    bpmn2_dataset = BPMNDataset(name="sapsam_2022_bpmn2", models=full_dataset)
+    return bpmn2_dataset
+
+
+def _load_bpmai_dataset(
+        path: str = BASE_BPMN_DATASETS_PATH,
+) -> BPMNDataset:
+    path = os.path.join(path, BPMAI_MODELS_PATH)
+
+    files = os.listdir(path)
+    models = []
+    for file in files:
+        if not file.endswith('.meta.json'):
+            continue
+
+        model_metadata = json.load(open(os.path.join(path, file), 'r'))
+        group = model_metadata['model']['groupName']
+        if not group == BPMN_PROCESS_GROUP_NAME:
+            continue
+
+        id, name, language = _extract_model_metadata(model_metadata)
+
+        file_path = os.path.join(path, f'{id}.json')
+
+        model_json_str = _load_model_text(file_path)
+        reduced_model_json = reduce_json_model(model_json_str)
+
+        bpmn_model = BPMNModel(
+            id=id,
+            file_path=file_path,
+            hash=None,
+            language=language,
+            model_json=reduced_model_json,
+            name=name,
+        )
+
+        models.append(bpmn_model)
+
+    return BPMNDataset(name='BPMAI Dataset', models=models)
